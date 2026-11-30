@@ -23,18 +23,35 @@ protected ranges, filter views, hidden rows, columns and tabs) and flags:
   EMPTY_TAB        a tab with headers and no data rows
   HIDDEN           hidden tabs, rows or columns (shared with the client even if hidden)
 
+Double check (--xlsx): the same sheet exported from Drive as .xlsx is a second, independent
+read path. Every string, number, dropdown list, comment and defined name in the export is
+checked the same way, and the two reads are compared:
+  SOURCE_MISMATCH  NPIs, emails, legal-entity names or dropdown options differ between the
+                   Sheets API read and the export (hard failure)
+
+Match to sources (--expect): a JSON file, kept OUTSIDE this repo, listing what the sheet
+should contain, taken from the sources of truth (NPPES, proposal, agreement, email thread):
+  {"npis": {"1234567893": "Entity or person name"}, "entities": ["Legal Name LLC"],
+   "emails": ["person@client.com"], "payers": ["Payer"], "facts": ["any exact text"]}
+  MISSING          an expected item is not in the sheet
+  UNEXPECTED       an NPI, legal entity or client email in the sheet that is not expected
+                   (hard failure for NPIs and legal entities)
+
 Usage:
   python3 -I scan_rfi.py SHEET.json --client "Client Name" [--client "Legal name"] \
-      --domain clientdomain.com [--allow "Extra payer or vendor"]
+      --domain clientdomain.com [--xlsx SHEET.xlsx] [--expect expect.json] \
+      [--allow "Extra payer or vendor"]
 
-Exit code 1 on any hard failure (FOREIGN_ORG, FOREIGN_DOMAIN, BAD_NPI), so a caller can
-gate on it. Nothing is written to disk; client data stays in the conversation.
+Exit code 1 on any hard failure (FOREIGN_ORG, FOREIGN_DOMAIN, BAD_NPI, SOURCE_MISMATCH,
+UNEXPECTED NPI or entity), so a caller can gate on it. Nothing is written to disk.
 """
 import argparse
 import difflib
+import html
 import json
 import re
 import sys
+import zipfile
 
 LEGAL_SUFFIX = re.compile(r"\b(LLC|L\.L\.C\.?|Inc\.?|Incorporated|Corp\.?|Corporation|PLLC|LLP|Ltd\.?|P\.C\.|PC|PA|Co\.)\b")
 ORG_WORD = re.compile(
@@ -91,6 +108,74 @@ def norm(s):
     return re.sub(r"[^a-z0-9 ]", " ", s.lower())
 
 
+def scan_xlsx(path, check_text, flag, bucket):
+    """Second read path: every string, number, dropdown, comment and name inside the .xlsx."""
+    z = zipfile.ZipFile(path)
+    names = z.namelist()
+
+    def read(n):
+        return z.read(n).decode("utf-8", "replace")
+
+    def texts(xml, tag):
+        return [html.unescape(re.sub(r"<[^>]+>", "", m)) for m in re.findall(rf"<{tag}\b[^>]*>(.*?)</{tag}>", xml, re.S)]
+
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        for si in re.findall(r"<si>(.*?)</si>", read("xl/sharedStrings.xml"), re.S):
+            shared.append(html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", si, re.S))))
+    wb = read("xl/workbook.xml")
+    sheet_names = re.findall(r'<sheet [^>]*name="([^"]+)"', wb)
+    for st, nm in re.findall(r'<sheet [^>]*state="(hidden|veryHidden)"[^>]*name="([^"]+)"', wb):
+        flag("HIDDEN", f"xlsx tab {nm}", f"tab is {st}")
+    for dn in texts(wb, "definedName"):
+        flag("NAMED_RANGE", "xlsx", dn)
+        check_text("xlsx defined name", dn, "meta")
+
+    for n in sorted(x for x in names if re.match(r"xl/worksheets/sheet\d+\.xml$", x)):
+        idx = int(re.search(r"(\d+)", n.rsplit("/", 1)[1]).group(1))
+        tab = sheet_names[idx - 1] if idx - 1 < len(sheet_names) else n
+        xml = read(n)
+        # Empty cells are self-closing (<c r="A1" s="3"/>); match them on their own so they
+        # never swallow the next cell's value.
+        for attrs, _, body in re.findall(r"<c\b([^>]*?)(/>|>(.*?)</c>)", xml, re.S):
+            ref = (re.search(r'r="([A-Z]+\d+)"', attrs) or [None, "?"])[1]
+            typ = (re.search(r't="(\w+)"', attrs) or [None, "n"])[1]
+            where = f"xlsx {tab}!{ref}"
+            f = re.search(r"<f[^>]*>(.*?)</f>", body, re.S)
+            if f:
+                check_text(where + " formula", html.unescape(f.group(1)), "meta")
+            v = re.search(r"<v>(.*?)</v>", body, re.S)
+            if typ == "s" and v:
+                check_text(where, shared[int(v.group(1))], "meta")
+            elif typ == "inlineStr":
+                check_text(where, "".join(texts(body, "t")), "meta")
+            elif typ in ("str", "e") and v:
+                check_text(where, html.unescape(v.group(1)), "meta")
+            elif v:
+                try:
+                    num = float(v.group(1))
+                    if num.is_integer():
+                        check_text(where, str(int(num)), "meta")
+                except ValueError:
+                    pass
+        if re.search(r'<row [^>]*hidden="1"', xml) or re.search(r'<col [^>]*hidden="1"', xml):
+            flag("HIDDEN", f"xlsx {tab}", "hidden rows or columns")
+        for formula in texts(xml, "formula1") + texts(xml, "xm:f"):
+            formula = formula.strip()
+            if formula.startswith('"') and formula.endswith('"'):
+                bucket["dropdown"].update(x.strip() for x in formula[1:-1].split(",") if x.strip())
+            check_text(f"xlsx {tab} dropdown", formula.strip('"'), "meta")
+
+    for n in names:
+        if re.match(r"xl/(comments\d*|threadedComments/.*)\.xml$", n):
+            for t in texts(read(n), "t") + texts(read(n), "text"):
+                flag("COMMENT", f"xlsx {n}", t)
+                check_text(f"xlsx comment {n}", t, "meta")
+        if n.startswith("xl/drawings/") and n.endswith(".xml"):
+            for t in texts(read(n), "a:t"):
+                check_text(f"xlsx drawing {n}", t, "meta")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("sheet_json")
@@ -98,6 +183,8 @@ def main():
     ap.add_argument("--domain", required=True, help="client email domain")
     ap.add_argument("--own-domain", action="append", default=["getsolum.com"])
     ap.add_argument("--allow", action="append", default=[], help="extra payer/vendor allowed to appear")
+    ap.add_argument("--xlsx", help="the same sheet exported from Drive as .xlsx (second read path)")
+    ap.add_argument("--expect", help="JSON of expected NPIs, entities, emails, payers, facts (keep outside the repo)")
     a = ap.parse_args()
 
     client = [norm(t).strip() for t in a.client]
@@ -108,6 +195,10 @@ def main():
     data = json.load(open(a.sheet_json))
     data = data.get("content", data)
     flags = []
+    # What each read path saw, for the cross-check and the match to sources.
+    seen_by = {"api": {"npis": set(), "emails": set(), "entities": set(), "dropdown": set(), "text": []},
+               "xlsx": {"npis": set(), "emails": set(), "entities": set(), "dropdown": set(), "text": []}}
+    current = {"path": "api"}
 
     def flag(kind, where, text):
         flags.append((kind, where, str(text)[:140]))
@@ -135,9 +226,22 @@ def main():
                 return text.strip()
         return None
 
+    def record(text):
+        bucket = seen_by[current["path"]]
+        bucket["text"].append(text)
+        for m in TEN.finditer(text):
+            if npi_ok(m.group(1)):
+                bucket["npis"].add(m.group(1))
+        for m in EMAIL_RE.finditer(text):
+            bucket["emails"].add(m.group(0).lower())
+        for part in re.split(r"[;\n]|,(?=\s*[A-Z])", text):
+            if LEGAL_SUFFIX.search(part) and len(part) <= 80:
+                bucket["entities"].add(" ".join(part.upper().split()))
+
     def check_text(where, text, kind_place, header=""):
         if not text:
             return
+        record(text)
         hit = foreign_org(text)
         if hit:
             flag("FOREIGN_ORG", where, hit)
@@ -246,6 +350,8 @@ def main():
                 rng = f"{t}!{col(c0 + ci)}{r0 + min(rws) + 1}:{col(c0 + ci)}{r0 + max(rws) + 1}"
                 print(f"  DROPDOWN {rng} ({len(rws)} cells) {typ} {list(vals)}")
                 for v in vals:
+                    # Excel stores a list as one comma-joined string, so compare comma-split parts.
+                    seen_by["api"]["dropdown"].update(x.strip() for x in v.split(",") if x.strip())
                     check_text(rng + " dropdown option", v, "meta")
                 if not header_for(min(rws), ci):
                     flag("HEADERLESS_DV", rng, "dropdown column has no header above it")
@@ -266,18 +372,74 @@ def main():
                         elif status.startswith("Pending") and answer:
                             flag("STATUS_MISMATCH", where, f"Pending, but answered: {answer}")
 
+    if a.xlsx:
+        current["path"] = "xlsx"
+        scan_xlsx(a.xlsx, check_text, flag, seen_by["xlsx"])
+        api, xl = seen_by["api"], seen_by["xlsx"]
+        for key in ("npis", "emails", "entities", "dropdown"):
+            only_api, only_xlsx = api[key] - xl[key], xl[key] - api[key]
+            for v in sorted(only_api):
+                flag("SOURCE_MISMATCH", f"{key}: Sheets API only", v)
+            for v in sorted(only_xlsx):
+                flag("SOURCE_MISMATCH", f"{key}: xlsx export only", v)
+        print(f"\nDOUBLE CHECK: API saw {len(api['npis'])} NPIs, {len(api['entities'])} legal entities, "
+              f"{len(api['dropdown'])} dropdown options; export saw {len(xl['npis'])}, {len(xl['entities'])}, "
+              f"{len(xl['dropdown'])}.")
+
+    if a.expect:
+        exp = json.load(open(a.expect))
+        sheet = seen_by["api"]
+        alltext = "\n".join(sheet["text"] + seen_by["xlsx"]["text"]).lower()
+        print("\n===== MATCH TO SOURCES")
+        exp_npis = {str(k): v for k, v in (exp.get("npis") or {}).items()}
+        for n, who in exp_npis.items():
+            ok = n in sheet["npis"]
+            print(f"  {'MATCH  ' if ok else 'MISSING'} NPI {n}  {who}")
+            if not ok:
+                flag("MISSING", "expected NPI", f"{n} {who}")
+        for n in sorted(sheet["npis"] - set(exp_npis)):
+            print(f"  UNEXPECTED NPI {n}")
+            flag("UNEXPECTED", "NPI not in expected list", n)
+        exp_ent = {" ".join(e.upper().split()) for e in exp.get("entities", [])}
+        for e in sorted(exp_ent):
+            ok = e in sheet["entities"]
+            print(f"  {'MATCH  ' if ok else 'MISSING'} entity {e}")
+            if not ok:
+                flag("MISSING", "expected entity", e)
+        for e in sorted(sheet["entities"] - exp_ent):
+            print(f"  UNEXPECTED entity {e}")
+            flag("UNEXPECTED", "legal entity not in expected list", e)
+        exp_em = {e.lower() for e in exp.get("emails", [])}
+        for e in sorted(exp_em):
+            ok = e in sheet["emails"]
+            print(f"  {'MATCH  ' if ok else 'MISSING'} email {e}")
+            if not ok:
+                flag("MISSING", "expected email", e)
+        client_emails = {e for e in sheet["emails"] if e.endswith("@" + a.domain.lower())}
+        for e in sorted(client_emails - exp_em):
+            print(f"  UNEXPECTED email {e}")
+            flag("UNEXPECTED_EMAIL", "client email not in expected list", e)
+        for kind in ("payers", "facts"):
+            for item in exp.get(kind, []):
+                ok = item.lower() in alltext
+                print(f"  {'MATCH  ' if ok else 'MISSING'} {kind[:-1]} {item}")
+                if not ok:
+                    flag("MISSING", f"expected {kind[:-1]}", item)
+
     print("\n===== FLAGS")
-    order = ["FOREIGN_ORG", "FOREIGN_DOMAIN", "BAD_NPI", "DOMAIN_TYPO", "NPI", "HIDDEN", "NOTE",
-             "NAMED_RANGE", "STATUS_MISMATCH", "HARDCODED_COUNT", "PLACEHOLDER", "HEADERLESS_DV", "EMPTY_TAB"]
+    order = ["FOREIGN_ORG", "FOREIGN_DOMAIN", "BAD_NPI", "SOURCE_MISMATCH", "UNEXPECTED", "MISSING",
+             "UNEXPECTED_EMAIL", "DOMAIN_TYPO", "NPI", "HIDDEN", "NOTE", "COMMENT", "NAMED_RANGE",
+             "STATUS_MISMATCH", "HARDCODED_COUNT", "PLACEHOLDER", "HEADERLESS_DV", "EMPTY_TAB"]
     seen = set()
     for kind, where, text in sorted(flags, key=lambda f: order.index(f[0])):
         if (kind, where, text) in seen:
             continue
         seen.add((kind, where, text))
         print(f"{kind:16} {where:44} {text}")
-    hard = [f for f in flags if f[0] in ("FOREIGN_ORG", "FOREIGN_DOMAIN", "BAD_NPI")]
+    hard = [f for f in flags if f[0] in ("FOREIGN_ORG", "FOREIGN_DOMAIN", "BAD_NPI", "SOURCE_MISMATCH")
+            or (f[0] == "UNEXPECTED")]
     print(f"\n{len(seen)} flags, {len(hard)} hard failures.")
-    print("RESULT:", "FAIL - remove every foreign organization before the client sees this sheet" if hard
+    print("RESULT:", "FAIL - fix every hard failure before the client sees this sheet" if hard
           else "PASS on automated checks. Still verify every NPI in NPPES and read the sheet by hand.")
     sys.exit(1 if hard else 0)
 

@@ -1,6 +1,6 @@
 ---
 name: rfi-qa
-description: Full QA of a client RFI (Request for Information / onboarding sheet) before a client sees it and every time it is checked. ALWAYS run on every RFI, with no exceptions, whenever an RFI is created, copied from a template or another client, pre-filled, edited, sent, shared, or when the user says "check the RFI", "review the RFI", "QA the RFI", "RFI for [client]", "onboarding sheet", "is the RFI ready", or a client replies about their RFI. Guarantees that no other company, organization or NPI appears anywhere in the sheet (cells, dropdowns, notes, formatting rules, hidden rows, version history), verifies every NPI in NPPES, and checks answers, statuses and follow-ups.
+description: Produce and QA a client RFI (Request for Information / onboarding sheet). ALWAYS run, with no exceptions, whenever an RFI is produced, created, copied from a template or another client, pre-filled, edited, sent or shared, and when the user says "make an RFI", "build the RFI", "check the RFI", "review the RFI", "QA the RFI", "RFI for [client]", "onboarding sheet", "is the RFI ready", or a client replies about their RFI. Every fact in the sheet is matched to its source (NPPES, proposal, agreement, email thread), every check runs twice through independent read paths, and an independent reviewer double-checks before anything is shared. Guarantees no other company, organization or NPI appears anywhere in the sheet (cells, dropdowns, notes, formatting rules, hidden rows, version history).
 ---
 
 # RFI QA
@@ -12,10 +12,31 @@ sheet, and the **dropdown option lists** (data validation), conditional-format r
 version history still carry the old client. Those don't show up when you just read the cells.
 
 Run this QA:
+- every time you produce an RFI (see "Producing a new RFI"), before anyone else sees it,
 - before an RFI is sent or shared with a client (blocking: do not share until it passes),
 - every time anyone asks to check, review or update an RFI,
 - whenever the client replies about the RFI or edits it,
 - after every fix (re-scan until clean).
+
+"Passes" means all three are true: both automated read paths agree and show no hard
+failure (steps 2 and 3), every fact matches its source (step 4), and the independent
+reviewer finds nothing you missed (step 6).
+
+## Producing a new RFI
+
+1. Gather the sources first: the signed agreement or proposal (products in scope, states,
+   entities, go-live), the email thread (contacts, emails, what was promised, dates), call
+   notes, and the client's own files (client list, payer list).
+2. File → Make a copy of the clean RFI template (rule 4). Rename it `RFI- <Client>`.
+3. Pre-fill only from sources. Entities and group NPIs come from NPPES (`npi_search` by
+   organization name and state, then `npi_lookup` each one). Contacts come from the email
+   thread. Scope comes from the agreement. Note in the comments column where each
+   pre-filled value came from.
+4. Reset every dropdown list (data validation) to this client: billing entities, and any
+   option that names the organization ("Waiting on <Client>"). Template dropdowns are where
+   other clients' names hide.
+5. Write the expected-facts file (step 4 below) while the sources are open.
+6. Run the full QA below. Share only after it passes.
 
 ## Hard rules
 
@@ -49,7 +70,7 @@ Run this QA:
 - The proposal or deck for the client, if it exists, to know which products, entities and
   states are in scope.
 
-## Step 2: Pull the whole sheet
+## Step 2: Pull the whole sheet, twice, through two independent read paths
 
 Don't trust the Drive text preview. It shows sample rows only and no dropdowns.
 Call Google Sheets `get_spreadsheet` with `includeGridData: true` and this field mask:
@@ -66,23 +87,34 @@ sheets.data.rowData.values.chipRuns, sheets.data.rowData.values.textFormatRuns.f
 
 The result is usually too large to return inline and gets saved to a file. That file is the input for step 3.
 
+Then pull the second read path at the same time: Drive `download_file_content` with
+`exportMimeType: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`. The
+export is a different serializer. It contains every string, number, dropdown definition,
+comment and defined name in the workbook, so anything the API read missed shows up as a
+mismatch. Pull both within minutes of each other, because the client may be editing.
+
 ## Step 3: Run the scanner
 
 ```
 python3 -I <skill dir>/scripts/scan_rfi.py <saved.json> \
-  --client "<Client short name>" --client "<Legal entity name>" --domain <clientdomain.com>
+  --client "<Client short name>" --client "<Legal entity name>" --domain <clientdomain.com> \
+  --xlsx <export.xlsx> --expect <scratchpad>/expect_<client>.json
 ```
 
 Add `--allow "<payer or vendor>"` for any legitimate payer or vendor the scanner doesn't know.
-Exit code 1 means a hard failure (foreign organization, foreign email domain, NPI that fails
-its check digit). Read every flag:
+Exit code 1 means a hard failure: foreign organization, foreign email domain, an NPI that fails
+its check digit, a mismatch between the two read paths, or an NPI or legal entity that is not
+in the expected-facts file. Read every flag:
 
 | Flag | What to do |
 |---|---|
 | FOREIGN_ORG | Remove it now (rule 1). For dropdowns, replace the option list with the client's own entities. |
 | FOREIGN_DOMAIN | An email at another company: remove it, or confirm with the user if it's a legitimate vendor. |
+| SOURCE_MISMATCH | The API read and the export disagree. Re-pull both. If it persists, open the sheet and find out which one is right before going on. |
+| UNEXPECTED | An NPI or legal entity in the sheet that no source supports. Treat it as foreign until a source proves otherwise. |
+| MISSING | A fact the sources say should be there is absent or written differently. Fix it if it's Solum's text; ask the client if it's theirs. |
 | DOMAIN_TYPO | Client typo in its own domain: flag it to the client (invoices and alerts would bounce). |
-| NPI | Verify each one in NPPES (step 4). |
+| NPI | Verify each one in NPPES (step 5). |
 | BAD_NPI | Not a valid NPI: ask the client. |
 | HIDDEN | Look at it. Hidden content is still shared with the client. |
 | STATUS_MISMATCH | Completed with no answer → confirm or set back to Pending. Pending with an answer → review and update. |
@@ -94,7 +126,37 @@ its check digit). Read every flag:
 The scanner is a floor, not a ceiling. Its organization detection is a heuristic, so also
 read every dropdown list and every non-client proper noun yourself.
 
-## Step 4: Verify every NPI in NPPES
+## Step 4: Match every fact to its source
+
+Build `expect_<client>.json` in the scratchpad (never in this repo) from the sources,
+not from the sheet:
+
+```json
+{"npis": {"<NPI>": "<legal name or person, as NPPES has it>"},
+ "entities": ["<LEGAL NAME LLC>"],
+ "emails": ["<person@clientdomain.com>"],
+ "payers": ["<Payer>"],
+ "facts": ["<exact text that must appear, e.g. BAA date, address, contact name>"]}
+```
+
+The scanner prints a MATCH / MISSING / UNEXPECTED line for each item. Also check by hand
+what can't be matched as exact text:
+
+| What | Source of truth |
+|---|---|
+| Entity legal names, group NPIs, addresses | NPPES (step 5) |
+| Rendering providers' names and NPIs | NPPES, and the client's own provider list |
+| States served | Agreement or proposal, and the NPPES addresses |
+| Products in scope (eligibility, coverage monitoring, prior auth...) | Signed agreement or proposal |
+| Contacts, roles and emails | Email thread signatures and the client's own answers |
+| BAA date, client list date, client count | The email or file where it happened |
+| Payers and portals | The client's payer list and answers; every payer named anywhere is on the payers tab |
+| Promises in Solum's comments ("already ran", "being set up") | What was actually done. Don't leave a claim you can't back up. |
+| Deadlines (payer rule changes, go-live) | The payer notice, the agreement |
+
+Every row must read MATCH. A value with no source gets one, gets asked about, or comes out.
+
+## Step 5: Verify every NPI in NPPES
 
 For each NPI the scanner lists, run `npi_lookup` and check:
 - **Type** matches the column: Group NPI → NPI-2; Individual / Rendering NPI → NPI-1.
@@ -110,7 +172,7 @@ For each NPI the scanner lists, run `npi_lookup` and check:
   `npi_search` by name to find candidates, but only fill one in if it's unambiguous;
   otherwise ask the client.
 
-## Step 5: Read the content end to end
+## Step 6: Read the content end to end, then get an independent second review
 
 Go row by row on every tab:
 - Every question has a sensible answer, or is honestly Pending.
@@ -124,15 +186,27 @@ Go row by row on every tab:
 - Dates and deadlines (payer rule changes, go-live) and whether the open items block them.
 - Nothing that shouldn't be in a sheet: passwords, PHI or patient documents.
 
-## Step 6: Fix, re-scan, report
+Then double-check with an independent reviewer: a fresh subagent that gets only the sheet ID,
+the client's name and domain, and where the sources are. Don't give it your findings or your
+expected-facts file. It runs steps 2 to 5 on its own, including its own NPPES lookups, and
+returns its own contamination verdict, NPI table and mismatch list. Compare its results with
+yours. Any difference gets resolved against the primary source before you report. Re-run it
+after fixes when the first round found anything.
+
+## Step 7: Fix, re-scan, report
 
 1. Fix Solum-side issues and remove anything foreign (rules 1 to 3) in one batch through
    `update_spreadsheet` (`setDataValidation`, `updateCells`).
-2. Pull the sheet again (step 2) and re-run the scanner. Repeat until there are no hard failures.
+2. Pull the sheet again through both read paths (step 2) and re-run the scanner with
+   `--xlsx` and `--expect`. Repeat until there are no hard failures and no MISSING item
+   that is Solum's to fix.
 3. If foreign data was ever in a sheet the client can edit, tell the user it is still in
    version history and offer a fresh copy (rule 4) to replace the shared one.
 4. Report to the user in this order:
    - **Contamination check:** PASS or FAIL, with exactly what was found and removed.
+   - **Double check:** what each read path saw (counts of NPIs, entities, dropdown options),
+     whether they agree, and whether the independent reviewer agrees.
+   - **Match table:** every fact, its value in the sheet, its source, and MATCH or the mismatch.
    - **NPI table:** every NPI with type, name match, status and license notes.
    - **Fixed by Solum:** each change.
    - **Needs the client:** each item, with the cell and the question to ask.
