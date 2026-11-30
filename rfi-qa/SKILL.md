@@ -210,20 +210,30 @@ after fixes when the first round found anything.
 ## Step 7: Fix, re-scan, report
 
 1. Fix Solum-side issues and remove anything foreign (rules 1 to 3) in one batch through
-   `update_spreadsheet` (`setDataValidation`, `updateCells`).
-2. Pull the sheet again through both read paths (step 2) and re-run the scanner with
+   `update_spreadsheet` (`setDataValidation`, `updateCells`). Write each cell with its own
+   `updateCells` and an exact `range` covering only that cell or a run of cells you are
+   setting. Never pad a row with empty `{}` cells to reach a later column: with
+   `fields: "userEnteredValue"` an empty cell is written as blank and erases what was there.
+2. Prove the edit touched only what you meant. Diff the sheet before and after (both
+   `get_spreadsheet` pulls, cell by cell). Every changed cell must be one you intended; any
+   cell that went from a value to blank, or changed when you didn't mean it to, is restored
+   from the earlier pull before you do anything else, and the user is told.
+3. Pull the sheet again through both read paths (step 2) and re-run the scanner with
    `--xlsx` and `--expect`. Repeat until there are no hard failures and no MISSING item
    that is Solum's to fix.
-3. If foreign data was ever in a sheet the client can edit, tell the user it is still in
+4. If foreign data was ever in a sheet the client can edit, tell the user it is still in
    version history and offer a fresh copy (rule 4) to replace the shared one.
-4. Report to the user in this order:
+5. Report to the user in this order:
    - **Contamination check:** PASS or FAIL, with exactly what was found and removed.
    - **Double check:** what each read path saw (counts of NPIs, entities, dropdown options),
      whether they agree, and whether the independent reviewer agrees.
    - **Match table:** every fact, its value in the sheet, its source, and MATCH or the mismatch.
    - **NPI table:** every NPI with type, name match, status and license notes.
-   - **Fixed by Solum:** each change.
+   - **Fixed by Solum:** each change, and the before/after diff result.
+   - **Status check:** every row's status against what Solum has actually done (setup
+     emails, Slack, the platform). Completed only with evidence; otherwise In Progress or
+     Pending Information, with a comment that says what is still needed.
    - **Needs the client:** each item, with the cell and the question to ask.
    - **Timing risks:** deadlines and blockers.
    - Link to the sheet.
-5. Offer to draft the client reply as a Gmail draft. Never send it without the user's OK.
+6. Offer to draft the client reply as a Gmail draft. Never send it without the user's OK.

@@ -54,7 +54,9 @@ import re
 import sys
 import zipfile
 
-LEGAL_SUFFIX = re.compile(r"\b(LLC|L\.L\.C\.?|Inc\.?|Incorporated|Corp\.?|Corporation|PLLC|LLP|Ltd\.?|P\.C\.|PC|PA|Co\.)\b")
+# Bare "PA"/"PC" are left out on purpose: in an RFI they mean prior auth far more often than
+# "professional association", so they only count in their dotted form.
+LEGAL_SUFFIX = re.compile(r"\b(LLC|L\.L\.C\.?|Inc\.?|Incorporated|Corp\.?|Corporation|PLLC|LLP|Ltd\.?|P\.C\.|P\.A\.|Co\.)(?=\W|$)")
 ORG_WORD = re.compile(
     r"\b(ABA|Autism|Behavioral|Behavior|Therapy|Therapies|Clinic|Center|Centre|Health|Healthcare|"
     r"Group|Solutions|Services|Pediatrics|Partners|Associates|Academy|Institute|Agency|Network)\b", re.I)
@@ -409,11 +411,12 @@ def main():
             flag("UNEXPECTED", "NPI not in expected list", n)
         exp_ent = {" ".join(e.upper().split()) for e in exp.get("entities", [])}
         for e in sorted(exp_ent):
-            ok = e in sheet["entities"]
+            ok = any(e in x for x in sheet["entities"])
             print(f"  {'MATCH  ' if ok else 'MISSING'} entity {e}")
             if not ok:
                 flag("MISSING", "expected entity", e)
-        for e in sorted(sheet["entities"] - exp_ent):
+        # A sentence that mentions an expected entity ("Set up under X LLC") is not a new entity.
+        for e in sorted(x for x in sheet["entities"] if not any(y in x for y in exp_ent)):
             print(f"  UNEXPECTED entity {e}")
             flag("UNEXPECTED", "legal entity not in expected list", e)
         exp_em = {e.lower() for e in exp.get("emails", [])}
