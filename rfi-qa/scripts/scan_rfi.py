@@ -22,6 +22,7 @@ protected ranges, filter views, hidden rows, columns and tabs) and flags:
   HEADERLESS_DV    a dropdown column with no header
   EMPTY_TAB        a tab with headers and no data rows
   HIDDEN           hidden tabs, rows or columns (shared with the client even if hidden)
+  DATE_COERCED     an answer like "5-8" that Sheets silently stored as a date
 
 Double check (--xlsx): the same sheet exported from Drive as .xlsx is a second, independent
 read path. Every string, number, dropdown list, comment and defined name in the export is
@@ -331,6 +332,12 @@ def main():
                         check_text(addr + " formula", uev["formulaValue"], "meta", hdr)
                     if fv:
                         check_text(addr, fv, place, hdr)
+                        # Sheets turns typed ranges like "5-8" or "3/4" into dates. The cell then
+                        # holds a date serial, not what the client wrote.
+                        if "numberValue" in uev and re.fullmatch(r"\d{1,2}[-/]\d{1,2}([-/]\d{2,4})?", fv) \
+                                and place == "data":
+                            flag("DATE_COERCED", addr, f"shows '{fv}' but stores {uev['numberValue']} (a date); "
+                                 "the client probably typed a range or count")
                         if re.fullmatch(r"\s*\d+\s+of\s+\d+\s+completed\s*", fv, re.I) and "formulaValue" not in uev:
                             flag("HARDCODED_COUNT", addr, fv)
                     if v.get("note"):
@@ -429,7 +436,7 @@ def main():
     print("\n===== FLAGS")
     order = ["FOREIGN_ORG", "FOREIGN_DOMAIN", "BAD_NPI", "SOURCE_MISMATCH", "UNEXPECTED", "MISSING",
              "UNEXPECTED_EMAIL", "DOMAIN_TYPO", "NPI", "HIDDEN", "NOTE", "COMMENT", "NAMED_RANGE",
-             "STATUS_MISMATCH", "HARDCODED_COUNT", "PLACEHOLDER", "HEADERLESS_DV", "EMPTY_TAB"]
+             "DATE_COERCED", "STATUS_MISMATCH", "HARDCODED_COUNT", "PLACEHOLDER", "HEADERLESS_DV", "EMPTY_TAB"]
     seen = set()
     for kind, where, text in sorted(flags, key=lambda f: order.index(f[0])):
         if (kind, where, text) in seen:

@@ -122,6 +122,7 @@ in the expected-facts file. Read every flag:
 | PLACEHOLDER | Template text left in a data cell: fill it in or ask. |
 | HEADERLESS_DV | Dropdown with no header: add the header (for example "PA required?") or remove the dropdown. |
 | EMPTY_TAB | Fill it with the open items or hide it. |
+| DATE_COERCED | Sheets stored the client's answer as a date. Set the cell to plain text and restore what they meant (ask if unsure). |
 
 The scanner is a floor, not a ceiling. Its organization detection is a heuristic, so also
 read every dropdown list and every non-client proper noun yourself.
@@ -185,6 +186,19 @@ Go row by row on every tab:
 - Solum's own instructions and comments: no typos, no stale promises, no wrong names.
 - Dates and deadlines (payer rule changes, go-live) and whether the open items block them.
 - Nothing that shouldn't be in a sheet: passwords, PHI or patient documents.
+- Solum's own comments are current: nothing still promising an event that already happened
+  ("on the kickoff call" after the kickoff) or a step already done ("being set up").
+- What Solum has told the client since (emails like "your account is ready", portal names,
+  setup decisions) is reflected in the sheet, and the sheet doesn't contradict it.
+- Deadlines from the sources (payer rule changes, go-live) are in the sheet, next to the
+  items that block them.
+- NPPES credentials match the role: a row listed as a BCBA should show a BCBA credential and a
+  license in the state served. Flag a missing credential, another state's license, or a
+  sole-proprietor NPI.
+- Values no source supports (Tax IDs, names spelled differently across sources) are marked
+  unverified and asked about, not assumed.
+- Client-facing documents that go with the RFI (the proposal, welcome email) name no other
+  client unless the user has approved them as references.
 
 Then double-check with an independent reviewer: a fresh subagent that gets only the sheet ID,
 the client's name and domain, and where the sources are. Don't give it your findings or your
